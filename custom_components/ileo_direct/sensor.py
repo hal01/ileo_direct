@@ -27,7 +27,7 @@ except ImportError:
     get_last_statistics = None
     StatisticMetaData = None
 
-# HA 2026.11 : le champ has_mean est remplacé par mean_type (cf. issue #7)
+# HA 2026.11+ : mean_type est obligatoire dans StatisticMetaData (cf. issue #7)
 try:
     from homeassistant.components.recorder.models import StatisticMeanType
 except ImportError:
@@ -40,9 +40,9 @@ from .const import DOMAIN, CONF_WATER_PRICE, CONF_WATER_PRICE_ENTITY
 
 
 def _no_mean_kwargs():
-    """Champ 'pas de moyenne' compatible avec les anciennes et nouvelles versions de HA."""
+    """Champs 'pas de moyenne' compatibles toutes versions de HA (< et >= 2026.11)."""
     if StatisticMeanType is not None:
-        return {"mean_type": StatisticMeanType.NONE}
+        return {"has_mean": False, "mean_type": StatisticMeanType.NONE}
     return {"has_mean": False}
 
 
@@ -63,26 +63,32 @@ async def async_setup_entry(hass, entry, async_add_entities):
     entities = [
         IleoCompteurIndex(coordinator, username),
         IleoConsommationJournaliere(coordinator, username),
-        IleoIndexModeGhost(coordinator, username, import_all_history, price, price_entity)
+        IleoIndexModeGhost(coordinator, username, import_all_history, price, price_entity),
     ]
 
     async_add_entities(entities, False)
 
+
 def _extract_data(row):
     """Extraction et nettoyage des données CSV."""
-    if not row or len(row) < 4: return None, None, None
+    if not row or len(row) < 4:
+        return None, None, None
     try:
         dt = None
         for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
             try:
                 dt = datetime.strptime(row[0], fmt)
                 break
-            except ValueError: continue
-        if not dt: return None, None, None
-        conso = float(str(row[1]).replace(',', '.').strip())
-        index = int(''.join(filter(str.isdigit, str(row[3]))))
+            except ValueError:
+                continue
+        if not dt:
+            return None, None, None
+        conso = float(str(row[1]).replace(",", ".").strip())
+        index = int("".join(filter(str.isdigit, str(row[3]))))
         return dt, conso, index
-    except: return None, None, None
+    except Exception:
+        return None, None, None
+
 
 # ==============================================================================
 # SENSORS CLASSIQUES
@@ -108,6 +114,7 @@ class IleoCompteurIndex(CoordinatorEntity, SensorEntity):
         dt, conso, _ = _extract_data(self.coordinator.data)
         return {"date_du_releve": dt.strftime("%d/%m/%Y"), "conso_jour": conso} if dt else {}
 
+
 class IleoConsommationJournaliere(CoordinatorEntity, SensorEntity):
     def __init__(self, coordinator, username):
         super().__init__(coordinator)
@@ -129,6 +136,7 @@ class IleoConsommationJournaliere(CoordinatorEntity, SensorEntity):
         dt, _, index = _extract_data(self.coordinator.data)
         return {"date_du_releve": dt.strftime("%d/%m/%Y"), "index": index} if dt else {}
 
+
 # ==============================================================================
 # GHOST SENSOR (Production)
 # ==============================================================================
@@ -149,12 +157,14 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
         self._attr_icon = "mdi:faucet-clock"
 
     @property
-    def native_value(self): return None
+    def native_value(self):
+        return None
 
     @property
     def cost_statistic_id(self):
         """Statistique externe du coût, propre à cette entité (ex. ileo_direct:ileo_index_mode_ghost_cout)."""
-        return f"{DOMAIN}:{self.entity_id.split('.', 1)[1]}_cout"
+        object_id = self.entity_id.split(".", 1)[1] if self.entity_id and "." in self.entity_id else "ileo_index_mode_ghost"
+        return f"{DOMAIN}:{object_id}_cout"
 
     @property
     def extra_state_attributes(self):
@@ -169,19 +179,22 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
     @callback
     def _handle_coordinator_update(self):
         super()._handle_coordinator_update()
-        if self.hass: self.hass.async_create_task(self._inject_history_logic())
+        if self.hass:
+            self.hass.async_create_task(self._inject_history_logic())
 
     async def _inject_history_logic(self):
-        if not self.coordinator.historical_rows: return
+        if async_import_statistics is None or not self.coordinator.historical_rows:
+            return
 
         clean_history = []
         for row in self.coordinator.historical_rows:
             dt_obj, _, idx = _extract_data(row)
             if dt_obj and idx is not None:
-                clean_history.append({'date': dt_obj, 'val': idx})
-        clean_history.sort(key=lambda x: x['date'])
+                clean_history.append({"date": dt_obj, "val": idx})
+        clean_history.sort(key=lambda x: x["date"])
 
-        if not clean_history: return
+        if not clean_history:
+            return
 
         # Vérif DB : on lit aussi state et sum du dernier point pour continuer le cumul
         last_stats_date = None
@@ -195,11 +208,15 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
             if last_stat and stat_id in last_stat and last_stat[stat_id]:
                 row = last_stat[stat_id][0]
                 start_ts = row["start"]
-                last_stats_date = dt_util.utc_from_timestamp(start_ts) if isinstance(start_ts, (int, float)) else dt_util.as_utc(start_ts)
+                last_stats_date = (
+                    dt_util.utc_from_timestamp(start_ts)
+                    if isinstance(start_ts, (int, float))
+                    else dt_util.as_utc(start_ts)
+                )
                 last_state = row.get("state")
                 last_sum = row.get("sum")
         except Exception:
-            pass # On ignore les erreurs de lecture silencieusement
+            pass  # On ignore les erreurs de lecture silencieusement
 
         # Filtrage
         rows_to_process = []
@@ -209,34 +226,35 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
         else:
             # Base existante : on ajoute le delta
             for item in clean_history:
-                item_utc = dt_util.as_utc(datetime.combine(item['date'].date(), time(12, 0)))
+                item_utc = dt_util.as_utc(datetime.combine(item["date"].date(), time(12, 0)))
                 if item_utc > last_stats_date:
                     rows_to_process.append(item)
 
-        if not rows_to_process: return
+        if not rows_to_process:
+            return
 
         # Injection : sum = cumul des écarts d'index, en partant de 0 sur une base vide.
-        # Avec sum = index, le Tableau Énergie comptait tout l'index comme consommation
-        # au premier point. Sur une base existante, on repart du dernier sum enregistré,
-        # ce qui reste continu même pour les historiques créés avec sum = index.
         if last_stats_date is None or last_state is None or last_sum is None:
-            prev_state, running_sum = rows_to_process[0]['val'], 0.0
+            prev_state, running_sum = rows_to_process[0]["val"], 0.0
         else:
             prev_state, running_sum = last_state, last_sum
 
         sum_before = running_sum
         stats_to_inject = []
         for item in rows_to_process:
-            dt_utc = dt_util.as_utc(datetime.combine(item['date'].date(), time(12, 0)))
-            delta = max(0, item['val'] - prev_state)  # un index qui recule n'est pas compté
+            dt_utc = dt_util.as_utc(datetime.combine(item["date"].date(), time(12, 0)))
+            delta = max(0, item["val"] - prev_state)
             running_sum += delta
-            prev_state = item['val']
-            stats_to_inject.append(StatisticData(start=dt_utc, state=item['val'], sum=running_sum))
+            prev_state = item["val"]
+            stats_to_inject.append(StatisticData(start=dt_utc, state=item["val"], sum=running_sum))
 
         if stats_to_inject:
-            _LOGGER.info(f"Ghost Injection: {len(stats_to_inject)} relevés insérés. Dernier index: {stats_to_inject[-1]['state']} L")
+            _LOGGER.info(
+                "Ghost Injection: %s relevés insérés. Dernier index: %s L",
+                len(stats_to_inject),
+                stats_to_inject[-1]["state"],
+            )
 
-            # Métadonnées standards (mean_type compatible HA 2026.11)
             metadata = StatisticMetaData(
                 **_no_mean_kwargs(),
                 has_sum=True,
@@ -250,16 +268,14 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
             try:
                 async_import_statistics(self.hass, metadata, stats_to_inject)
             except Exception as e:
-                _LOGGER.error(f"Erreur Injection Ghost: {e}")
+                _LOGGER.error("Erreur Injection Ghost: %s", e)
                 return
 
             if self._cost_enabled():
                 await self._inject_cost(stats_to_inject, sum_before)
 
     # --------------------------------------------------------------------------
-    # Coût : le Ghost n'ayant pas d'état, le capteur de coût automatique du
-    # Tableau Énergie reste "unknown". On injecte donc une statistique externe
-    # de coût, à la même date que la consommation.
+    # Coût : statistique externe injectée à la même date que la consommation
     # --------------------------------------------------------------------------
     def _cost_enabled(self):
         return bool(self._price_entity) or self._price > 0
@@ -272,17 +288,26 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
                 return float(st.state)
             except (AttributeError, TypeError, ValueError):
                 if self._price > 0:
-                    _LOGGER.warning(f"{self._price_entity} indisponible, prix fixe utilisé ({self._price} €/m³)")
+                    _LOGGER.warning(
+                        "%s indisponible, prix fixe utilisé (%s €/m³)",
+                        self._price_entity,
+                        self._price,
+                    )
                     return self._price
-                _LOGGER.warning(f"{self._price_entity} indisponible, coût non calculé pour ces relevés")
+                _LOGGER.warning(
+                    "%s indisponible, coût non calculé pour ces relevés",
+                    self._price_entity,
+                )
                 return None
         return self._price
 
     async def _inject_cost(self, stats_to_inject, sum_before):
         """Cumule le coût (volume × prix au moment de l'injection)."""
-        if async_add_external_statistics is None: return
+        if async_add_external_statistics is None:
+            return
         price = self._price_m3()
-        if price is None: return
+        if price is None:
+            return
 
         cost_id = self.cost_statistic_id
         cost_sum = 0.0
@@ -300,7 +325,9 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
         for s in stats_to_inject:
             cost_sum += (s["sum"] - prev) / 1000 * price
             prev = s["sum"]
-            cost_rows.append(StatisticData(start=s["start"], state=round(cost_sum, 4), sum=round(cost_sum, 4)))
+            cost_rows.append(
+                StatisticData(start=s["start"], state=round(cost_sum, 4), sum=round(cost_sum, 4))
+            )
 
         metadata = StatisticMetaData(
             **_no_mean_kwargs(),
@@ -313,6 +340,11 @@ class IleoIndexModeGhost(CoordinatorEntity, SensorEntity):
         )
         try:
             async_add_external_statistics(self.hass, metadata, cost_rows)
-            _LOGGER.info(f"Coût eau: {len(cost_rows)} relevés, cumul {cost_sum:.2f} € (prix {price} €/m³)")
+            _LOGGER.info(
+                "Coût eau: %s relevés, cumul %.2f € (prix %s €/m³)",
+                len(cost_rows),
+                cost_sum,
+                price,
+            )
         except Exception as e:
-            _LOGGER.error(f"Erreur injection coût eau: {e}")
+            _LOGGER.error("Erreur injection coût eau: %s", e)
