@@ -37,7 +37,14 @@ class IleoCoordinator(DataUpdateCoordinator):
                 "connexion": "1",
                 "valider": "je me connecte"
             }
-            async with self.session.post(URL_LOGIN, data=payload) as resp:
+            # Iléo répond 302 vers /espaceperso/tableau-de-bord.aspx après une
+            # connexion réussie. Cette page peut mettre plus de 30 s et finir en
+            # 504, ce qui faisait échouer la configuration (« identifiants
+            # invalides ») alors que la session était ouverte. Le cookie de
+            # session suffit pour l'export CSV : on ne suit pas la redirection.
+            async with self.session.post(
+                URL_LOGIN, data=payload, allow_redirects=False
+            ) as resp:
                 if resp.status not in [200, 302]:
                     raise UpdateFailed(f"Erreur connexion: {resp.status}")
                 await resp.text()
